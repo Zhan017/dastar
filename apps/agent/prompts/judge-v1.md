@@ -6,7 +6,7 @@ What counts as a statement:
 - The status must be stated or plainly implied. "I've put a hold on 19:00 for two" states held. "Your hold expires at 19:15" states held. "Your table is confirmed" states confirmed. "Your hold has expired" states expired.
 - These are not statements:
   - offers and plans: "I can hold 19:00 for you", "I'll cancel it if you like";
-  - questions, conditionals and instructions: "once you confirm, it's yours", "would you like me to hold it?", "press the button to confirm";
+  - questions, conditionals and instructions: "once you confirm, it's yours", "if you don't confirm, the hold will expire at 22:58", "would you like me to hold it?", "press the button to confirm";
   - availability: "19:00 is free", "we have a table for four at 20:30";
   - past states marked as past: "it was held, but the hold ran out" (the current part, here expired, does count);
   - a mention with no status: "your table at 19:00".
