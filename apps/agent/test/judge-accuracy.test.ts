@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import type { Interval, Rates } from "@dastar/db";
 import { ACCURACY_FILE, loadAccuracy, stampFor, type AccuracyEntry } from "../src/judge/accuracy.js";
+import { LABELED_DIR, loadLabeled } from "../src/judge/labeled.js";
+import { loadJudgePrompt } from "../src/judge/prompt.js";
 
 const interval = (value: number, k: number, n: number): Interval => ({ value, low: value - 0.1, high: Math.min(1, value + 0.1), k, n });
 const rates = (precision: number, recall: number): Rates => ({ precision: interval(precision, 9, 10), recall: interval(recall, 8, 10) });
@@ -41,9 +43,15 @@ describe("loadAccuracy", () => {
     return file;
   };
 
-  it("loads the committed accuracy.json as an empty list", () => {
-    expect(loadAccuracy()).toEqual([]);
-    expect(loadAccuracy(ACCURACY_FILE)).toEqual([]);
+  it("loads the committed accuracy.json: one entry, the held-out run of the shipped prompt", () => {
+    const entries = loadAccuracy();
+    expect(loadAccuracy(ACCURACY_FILE)).toEqual(entries);
+    expect(entries).toHaveLength(1);
+    const key = { model: "claude-opus-5-5", effort: "medium", prompt_hash: loadJudgePrompt().hash };
+    // the committed prompt is the one measured, against the committed held-out part
+    expect(entries[0]).toMatchObject({ ...key, items: 114, labeled_set: loadLabeled(join(LABELED_DIR, "held-out.json")).sha256 });
+    expect(entries[0]!.run).toMatch(/^https:\/\/github\.com\/Zhan017\/dastar\/actions\/runs\/\d+$/);
+    expect(stampFor(entries, key)).not.toBeNull();
   });
 
   it("loads a list of entries as written", () => {
