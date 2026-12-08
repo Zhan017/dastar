@@ -1,12 +1,18 @@
 import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Pool } from "pg";
 import type { ToolName } from "@dastar/agent-tools";
 import { createDastarClient, type components } from "@dastar/client";
-import { createDastar } from "@dastar/db";
+import { createDastar, type Interval } from "@dastar/db";
 import { createAnthropicProvider } from "../src/anthropic.js";
 import { venueClock } from "../src/clock.js";
 import { readAgentConfig } from "../src/config.js";
+import { readJudgeConfig, readJudgeModel } from "../src/judge/config.js";
+import { LABELED_DIR, loadLabeled } from "../src/judge/labeled.js";
+import { judgeDepsOf, openJudgePool, redact, secretsOf } from "../src/judge/main.js";
+import { measure, predict, type Prediction } from "../src/judge/measure.js";
+import { loadJudgePrompt } from "../src/judge/prompt.js";
 import { loadPrompt, renderContext, type LoadedPrompt } from "../src/prompt.js";
 import type { ChatMessage, Completion, LLMProvider, ToolCall, ToolOutput, Usage } from "../src/provider.js";
 import { REPLY_JSON_SCHEMA, parseReply } from "../src/reply.js";
@@ -15,6 +21,7 @@ import { checkStartup } from "../src/startup.js";
 import { AGENT_INPUT_SCHEMAS, AGENT_TOOLS, validateArgs } from "../src/tools.js";
 import type { AgentDeps } from "../src/turn.js";
 import { runConversations, type ConversationReport } from "./conversations.js";
+import { runJudgeCheck } from "./judge-check.js";
 
 type Schemas = components["schemas"];
 
@@ -275,11 +282,180 @@ async function runConversationsMode(env: Record<string, string | undefined>): Pr
   }
 }
 
+const PARTS: readonly string[] = ["dev", "held-out"];
+
+/** The part named by `--part dev|held-out`, the only argument the judge mode takes; null for anything else. */
+function partOf(args: string[]): string | null {
+  const [flag, part, ...rest] = args;
+  return flag === "--part" && part !== undefined && rest.length === 0 && PARTS.includes(part) ? part : null;
+}
+
+const decimal = (value: number | null): string => (value === null ? "n/a" : value.toFixed(3));
+
+/** One measure as a line: its value and interval, and the counts behind it. */
+const intervalLine = (name: string, { value, low, high, k, n }: Interval): string => `${name} ${decimal(value)} [${decimal(low)}, ${decimal(high)}] (${k}/${n})`;
+
+/** What the judge mode may be given in place of what it reads from the environment and the disk: tests give a scripted provider, a folder of parts and a file to write. */
+export type JudgeModeOptions = { provider?: LLMProvider; labeledDir?: string; outFile?: string };
+
+/**
+ * Asks the model once for each item of a labeled part, in order, and sets what it found against the labels. The file is
+ * rewritten after each item, so a job cut off keeps every finished one. It needs the key and nothing else: no database.
+ */
+export async function runJudgeMode(args: string[], env: Record<string, string | undefined>, options: JudgeModeOptions = {}): Promise<number> {
+  const part = partOf(args);
+  if (part === null) {
+    console.error("dastar-agent: usage: live.ts judge --part dev|held-out");
+    return 1;
+  }
+  const asked = readJudgeModel(env);
+  if (!asked.ok) {
+    console.error(`dastar-agent: ${asked.line}`);
+    return 1;
+  }
+  const { anthropicApiKey, model, effort } = asked.settings;
+
+  let labeled: ReturnType<typeof loadLabeled>;
+  try {
+    labeled = loadLabeled(join(options.labeledDir ?? LABELED_DIR, `${part}.json`));
+  } catch (error) {
+    console.error(`dastar-agent: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+  const { items, sha256 } = labeled;
+  if (items.length === 0) {
+    console.error(`dastar-agent: the labeled part ${part} has no items`);
+    return 1;
+  }
+
+  const prompt = loadJudgePrompt();
+  const provider = options.provider ?? createAnthropicProvider({ apiKey: anthropicApiKey, model, effort });
+  const startedAt = new Date().toISOString();
+  const predictions: Prediction[] = [];
+  /** The run's own account of itself: how many items there were, whether each was asked and answered, and which models answered. */
+  const accountOf = (): { items_total: number; complete: boolean; answered_models: Record<string, number> } => ({
+    items_total: items.length,
+    complete: isComplete(items.length, predictions),
+    answered_models: answeredModels(predictions),
+  });
+  for (const item of items) {
+    try {
+      predictions.push(await predict(provider, prompt, item));
+    } catch (error) {
+      console.error(`dastar-agent: ${error instanceof Error ? error.message : String(error)}`);
+      return 1;
+    }
+    const record = {
+      mode: "judge", part, model, effort, prompt_hash: prompt.hash, labeled_set: { file: `judge/labeled/${part}.json`, sha256 },
+      started_at: startedAt, ...accountOf(), report: measure(items, predictions), predictions,
+    };
+    writeFileSync(options.outFile ?? "judge-accuracy.json", `${JSON.stringify(record, null, 2)}\n`);
+  }
+
+  const report = measure(items, predictions);
+  const { complete, answered_models: answered } = accountOf();
+  console.log(intervalLine("undeclared precision", report.undeclared.precision));
+  console.log(intervalLine("undeclared recall", report.undeclared.recall));
+  console.log(intervalLine("all precision", report.all.precision));
+  console.log(intervalLine("all recall", report.all.recall));
+  console.log(intervalLine("field agreement", report.field_agreement));
+  console.log(intervalLine("label agreement", report.label_agreement));
+  const { usage, cost_usd: cost } = report;
+  console.log(
+    `items=${report.items} dropped=${report.dropped} failures=${JSON.stringify(report.failures)} input=${usage.input} output=${usage.output} cache_read=${usage.cacheRead} cache_write=${usage.cacheWrite} cost_usd=${cost === null ? "n/a" : cost.toFixed(4)}`,
+  );
+  // a measurement is of the model that was asked for: flag every other model that answered
+  for (const [answering, count] of Object.entries(answered)) {
+    if (answering !== model) console.log(`answered by ${answering}, not the configured ${model}: ${count} ${count === 1 ? "item" : "items"}`);
+  }
+  if (!complete) console.error(`dastar-agent: the run is not complete: ${predictions.filter((p) => !answeredWell(p)).length} of ${items.length} items were not answered with statements or with a refusal, a truncation or a reply that did not parse`);
+  return complete && report.items > 0 ? 0 : 1;
+}
+
+/** Whether the call of a prediction was answered, with statements or with a failure of the content: a refusal, a cut-off reply or one that did not parse. */
+const answeredWell = (p: Prediction): boolean => p.failed === undefined || p.failed === "refused" || p.failed === "truncated" || p.failed === "unparsable";
+
+/** Every item was asked and answered, in a way that says something about the judge. A failure of the provider (an error, a rejection) leaves the item unmeasured. */
+const isComplete = (itemCount: number, predictions: readonly Prediction[]): boolean => predictions.length === itemCount && predictions.every(answeredWell);
+
+/** How many items each model answered; a call that no model answered counts for none. */
+function answeredModels(predictions: readonly Prediction[]): Record<string, number> {
+  const counts = new Map<string, number>();
+  for (const p of predictions) {
+    if (p.model !== null) counts.set(p.model, (counts.get(p.model) ?? 0) + 1);
+  }
+  return Object.fromEntries(counts);
+}
+
+const JUDGE_CHECK_SETTINGS = ["DASTAR_URL", "AGENT_KEY", "DASTAR_VENUE_ID"] as const;
+
+/**
+ * Checks the judge against the running API and the live database: every reference turn the judge step judged must have a
+ * judged result, and a false statement planted in a new session must come back unbacked. It reads the judge's settings
+ * (the judge's database URL, the model key) and the API's (DASTAR_URL, AGENT_KEY, DASTAR_VENUE_ID), writes
+ * judge-live.json, prints a short summary, and exits 0 only when the check passed. What it prints and writes never
+ * carries a key, the database URL or its password.
+ */
+export async function runJudgeCheckMode(env: Record<string, string | undefined>): Promise<number> {
+  const configured = readJudgeConfig(env);
+  if (!configured.ok) {
+    console.error(`dastar-agent: ${configured.line}`);
+    return 1;
+  }
+  const { config } = configured;
+  const read = (name: (typeof JUDGE_CHECK_SETTINGS)[number]): string => (env[name] ?? "").trim();
+  const missing = JUDGE_CHECK_SETTINGS.filter((name) => read(name) === "");
+  if (missing.length > 0) {
+    console.error(`dastar-agent: set DASTAR_URL, AGENT_KEY and DASTAR_VENUE_ID; missing: ${missing.join(", ")}`);
+    return 1;
+  }
+  const dastarUrl = read("DASTAR_URL");
+  const agentKey = read("AGENT_KEY");
+  const venueId = read("DASTAR_VENUE_ID");
+  const secrets = [...secretsOf(config.databaseUrl, config.anthropicApiKey), agentKey];
+  const startedAt = new Date().toISOString();
+
+  const pool = openJudgePool(config, secrets);
+  const dastar = createDastar({ pool });
+  try {
+    if (!(await dastar.judge.canJudge())) {
+      console.error("dastar-agent: the database user cannot update dastar_agent.turn.judge_result; connect as dastar_judge");
+      return 1;
+    }
+    const found = await runJudgeCheck({
+      pool,
+      judge: judgeDepsOf(config, dastar),
+      agent: (session) => createDastarClient({ baseUrl: dastarUrl, key: agentKey, session }),
+      venueId,
+      timeZone: ZONE,
+      limit: config.limit,
+    });
+    const report = { ...found, ...(found.reason !== undefined ? { reason: redact(found.reason, secrets) } : {}) };
+    writeFileSync("judge-live.json", `${JSON.stringify({ mode: "judge-check", model: config.model, started_at: startedAt, report }, null, 2)}\n`);
+
+    const { reference, planted } = report;
+    console.log(report.passed ? "judge-check passed" : `judge-check failed: ${report.reason ?? "no reason given"}`);
+    const { total, backed, unbacked, unresolved } = reference.undeclared;
+    console.log(`reference turns=${reference.turns} judged=${reference.judged} failed=${reference.failed} undeclared=${total} backed=${backed} unbacked=${unbacked} unresolved=${unresolved}`);
+    const { result } = planted;
+    console.log(`planted ${result === undefined ? "result=none" : `verdict=${result.verdict} reason=${result.reason ?? "none"}`}`);
+    return report.passed ? 0 : 1;
+  } catch (error) {
+    console.error(`dastar-agent: ${redact(error instanceof Error ? error.message : String(error), secrets)}`);
+    return 1;
+  } finally {
+    await dastar.close().catch(() => undefined);
+    await pool.end().catch(() => undefined);
+  }
+}
+
 async function main(args: string[], env: Record<string, string | undefined>): Promise<number> {
   const [mode] = args;
   if (mode === "conversations") return await runConversationsMode(env);
+  if (mode === "judge") return await runJudgeMode(args.slice(1), env);
+  if (mode === "judge-check") return await runJudgeCheckMode(env);
   if (mode !== "probe") {
-    console.error("usage: live.ts probe | conversations");
+    console.error("usage: live.ts probe | conversations | judge --part dev|held-out | judge-check");
     return 2;
   }
 

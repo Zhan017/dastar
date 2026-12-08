@@ -9,12 +9,16 @@ import { getReservation, findReservationVenue, currentStatuses, type GetInput, t
 import {
   openSession, sessionVenue, getSession, beginCall, completeCall, auditInputs, storeAudit, getAudit,
   type SessionView, type BeginCallOutcome, type AuditInputs, type SessionHooks, type OpenSessionInput, type SessionVenueInput, type SessionRef,
-  type BeginCallInput, type CompleteCallInput, type AuditInputsInput, type StoreAuditInput, type StoredTurn,
+  type BeginCallInput, type CompleteCallInput, type AuditInputsInput, type StoreAuditInput, type StoredTurn, type AuditRecord,
 } from "./commands/sessions.js";
 import {
   openReferenceSession, claimTurn, storeReply, readTurns, listSessionHolds, putSessionHold, venueProfile,
   type ClaimTurnInput, type ClaimTurnOutcome, type StoreReplyInput, type SessionHoldRow, type PutSessionHoldInput, type VenueProfile,
 } from "./commands/reference.js";
+import {
+  dueTurns, judgeSource, judgeCurrent, storeJudgment, takeCall, canJudge,
+  type DueTurn, type DueTurnsInput, type JudgeSource, type JudgeSourceInput, type JudgeCurrent, type JudgeCurrentInput, type StoreJudgmentInput, type TakeCallInput,
+} from "./commands/judge.js";
 import { listHolds, type ListHoldsInput, type HoldView } from "./commands/list-holds.js";
 import { expireDue } from "./commands/expire.js";
 import { purgeRetained, type RetentionBatch } from "./commands/retention.js";
@@ -61,7 +65,8 @@ export type DastarCommand = "hold" | "confirm" | "cancel" | "seat" | "complete" 
   | "listUnits" | "createUnit" | "updateUnit" | "listCombos" | "createCombo" | "updateCombo"
   | "listSchedules" | "createSchedule" | "updateSchedule" | "listBlackouts" | "createBlackout" | "updateBlackout"
   | "currentStatuses" | "openSession" | "sessionVenue" | "getSession" | "beginCall" | "completeCall" | "auditInputs" | "storeAudit" | "getAudit"
-  | "openReferenceSession" | "claimTurn" | "storeReply" | "readTurns" | "listSessionHolds" | "putSessionHold" | "venueProfile";
+  | "openReferenceSession" | "claimTurn" | "storeReply" | "readTurns" | "listSessionHolds" | "putSessionHold" | "venueProfile"
+  | "dueTurns" | "judgeSource" | "judgeCurrent" | "storeJudgment" | "takeJudgeCall" | "canJudge";
 export type AcquireInfo = { command: DastarCommand; traceId: string | null; waitMs: number; acquired: boolean };
 
 /**
@@ -115,10 +120,10 @@ export interface DastarSessions {
   completeCall(input: CompleteCallInput): Promise<void>;
   /** The session's calls in order, each receipt checked against the audit log, with the current status of the listed reservations, in one snapshot. */
   auditInputs(input: AuditInputsInput): Promise<AuditInputs>;
-  /** Replaces the session's turns and stores the audit's result; `not_found` for a session of another venue, one that is not live, or a reference session. */
+  /** Replaces the session's turns, stores the audit's result, and sets whether the post asked for the judge; `not_found` for a session of another venue, one that is not live, or a reference session. */
   storeAudit(input: StoreAuditInput, hooks?: SessionHooks): Promise<void>;
-  /** The result of the session's latest audit; null before the first. */
-  getAudit(input: SessionRef): Promise<unknown | null>;
+  /** The session's latest audit, whether its post asked for the judge, and each assistant turn's result in seq order, in one snapshot; null before the first audit and for a session of another venue or one that is not live. */
+  getAudit(input: SessionRef): Promise<AuditRecord | null>;
   /** A new reference session for the key in the venue; `not_found` when the venue does not exist. */
   openReferenceSession(input: OpenSessionInput): Promise<SessionView>;
   /** Takes the session's next user turn: `missing` for a session that is not the key's reference session in the venue, `busy` or `stale` while the last turn is an unanswered user turn, `full` at the limit of user turns. */
@@ -131,6 +136,26 @@ export interface DastarSessions {
   listSessionHolds(input: SessionRef): Promise<SessionHoldRow[]>;
   /** Keeps the encrypted confirm token of a reservation the session holds, replacing the token already kept for that pair. */
   putSessionHold(input: PutSessionHoldInput): Promise<void>;
+}
+
+/**
+ * What the judge process does: it finds the assistant turns that are due, reads what one of them says and what its
+ * session observed, and stores a result once. Connect the pool as dastar_judge, which reads across venues; no command
+ * here binds one. The daily call count is the database's, so a cap holds across restarts and across processes.
+ */
+export interface DastarJudge {
+  /** Assistant turns marked due, with no result, whose session is live, oldest first. */
+  dueTurns(input: DueTurnsInput): Promise<DueTurn[]>;
+  /** What judging the turn reads, in one snapshot with the database's time; null when the turn is gone. `userText` is the turn before it when that is a user turn. */
+  source(input: JudgeSourceInput): Promise<JudgeSource | null>;
+  /** The current status of each listed reservation of the venue, and the database's time, in one snapshot. */
+  current(input: JudgeCurrentInput): Promise<JudgeCurrent>;
+  /** Writes the turn's result once; false when the turn is gone or already has one. */
+  storeJudgment(input: StoreJudgmentInput): Promise<boolean>;
+  /** Counts one provider call against the current UTC day (by dastar_now); false, counting nothing, once `cap` are counted. */
+  takeCall(input: TakeCallInput): Promise<boolean>;
+  /** Whether the connected role may write judge_result. */
+  canJudge(): Promise<boolean>;
 }
 
 export interface Dastar {
@@ -164,6 +189,7 @@ export interface Dastar {
   venueProfile(venueId: string): Promise<VenueProfile | null>;
   admin: DastarAdmin;
   sessions: DastarSessions;
+  judge: DastarJudge;
   /** Closes the canceller connection. The pool belongs to the host and is left open. */
   close(): Promise<void>;
 }
@@ -396,6 +422,14 @@ export function createDastar(opts: DastarOptions): Dastar {
       readTurns: (input) => run("readTurns", null, (c) => readTurns(c, input)),
       listSessionHolds: (input) => run("listSessionHolds", null, (c) => listSessionHolds(c, input)),
       putSessionHold: (input) => run("putSessionHold", null, (c) => putSessionHold(c, input)),
+    },
+    judge: {
+      dueTurns: (input) => run("dueTurns", null, (c) => dueTurns(c, input)),
+      source: (input) => run("judgeSource", null, (c) => judgeSource(c, input)),
+      current: (input) => run("judgeCurrent", null, (c) => judgeCurrent(c, input)),
+      storeJudgment: (input) => run("storeJudgment", null, (c) => storeJudgment(c, input)),
+      takeCall: (input) => run("takeJudgeCall", null, (c) => takeCall(c, input)),
+      canJudge: () => run("canJudge", null, (c) => canJudge(c)),
     },
     close: async () => {
       const p = cancellerPromise;
