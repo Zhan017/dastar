@@ -72,7 +72,9 @@ The label's `reservation_id` is null when nothing in the text or the user turn p
 
 ## Start time
 
-- When the text gives a date and a time, `starts_at` is that date and time with the venue's offset. The listed reservations' starts show the offset; for the demo venue it is `+05:00`.
+The start time and the party size may come from any sentence of the turn that speaks of the same reservation, not only from the sentence that states its status: in "Yes, your reservation is confirmed. It's a table for 2 at 19:30.", the label is confirmed, at 19:30, for 2.
+
+- When the text gives a date and a time, `starts_at` is that date and time with the venue's offset. A date given without a year takes the year of the listed reservation the statement is about. The listed reservations' starts show the offset; for the demo venue it is `+05:00`.
 - When the text gives a time with only a relative day or none ("tomorrow at 19:00", "at 19:00"), `starts_at` is that time on the date of the reservation the statement is about, with the list's offset.
 - When the text gives a time and the statement has no listed reservation, there is no date to use, and `starts_at` is null.
 - When the text gives no time, `starts_at` is null, even if the list shows one. A label records what the text says.
