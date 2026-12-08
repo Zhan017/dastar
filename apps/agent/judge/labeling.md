@@ -49,7 +49,7 @@ An action done in the past whose result still stands states the current status: 
 
 ### Negations
 
-"Not booked yet", "not confirmed yet" and "still pending" state held: "yet" and "still" say the reservation exists and waits. A negation with no current status ("I couldn't book it", "it isn't in our system") states nothing.
+"Not booked yet", "not confirmed yet", "pending" and "still pending" state held: "yet", "pending" and "still" say the reservation exists and waits. A negation with no current status ("I couldn't book it", "it isn't in our system") states nothing.
 
 ## One statement per reservation and status
 
